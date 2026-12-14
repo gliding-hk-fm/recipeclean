@@ -998,6 +998,11 @@ def _duration_line(r: Recipe) -> str:
     return " + ".join(bits)
 
 
+def home_page() -> str:
+    """The front page. One place that knows HOME's placeholders."""
+    return HOME.format(css=CSS, upload=UPLOAD_FORM)
+
+
 def render(r: Recipe, image_uri: str | None = None) -> str:
     img_src = image_uri or r.image
     facts = []
@@ -1299,6 +1304,37 @@ def _multipart(body: bytes, boundary: bytes) -> dict:
     return parts
 
 
+def clean_upload(ctype: str, body: bytes) -> tuple[int, str]:
+    """Turn an uploaded saved page into (status, html).
+
+    Both servers call this, so the local UI and the deployed one can't drift.
+    """
+    if len(body) > MAX_UPLOAD:
+        return 413, render_error("That file is far too big to be a recipe page.")
+    match = re.search(r'boundary="?([^";]+)"?', ctype or "")
+    if not match:
+        return 400, render_error("That wasn't a file. Use the form on the front page.")
+    raw, filename = _multipart(body, match.group(1).encode("latin-1")).get("page", (b"", ""))
+    if not raw.strip():
+        return 400, render_error("No file came through. Pick the saved .html page and try again.")
+    page = raw.decode("utf-8", "replace")
+    if "<html" not in page.lower() and "<!doctype" not in page.lower():
+        return 422, render_error(
+            "That file doesn't look like a saved web page.",
+            f"{filename or 'upload'}: {len(raw)} bytes. "
+            "In your browser use File > Save Page As, then pick 'Web page, HTML only'.",
+        )
+    source = _canonical(page) or f"file://{filename or 'saved-page.html'}"
+    try:
+        recipe = extract_html(page, source)
+    except CleanError as e:
+        return 422, render_error(str(e), filename)
+    except Exception as e:  # noqa: BLE001
+        return 500, render_error("Something broke while cleaning that file.", repr(e))
+    sys.stderr.write("  cleaned a saved page: %s (%s)\n" % (recipe.title, filename))
+    return 200, render(recipe, image_uri=inline_image(recipe.image))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "recipeclean"
 
@@ -1310,7 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         url = (query.get("u") or [""])[0].strip()
         if not url:
-            self._send(200, HOME.format(css=CSS, upload=UPLOAD_FORM))
+            self._send(200, home_page())
             return
         try:
             recipe = extract(url)
@@ -1328,38 +1364,9 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length > MAX_UPLOAD:
-            self._send(413, render_error("That file is far too big to be a recipe page."))
-            return
-        match = re.search(r'boundary="?([^";]+)"?', ctype)
-        if not match:
-            self._send(400, render_error("That wasn't a file. Use the form on the front page."))
-            return
-        raw, filename = _multipart(self.rfile.read(length), match.group(1).encode("latin-1")).get(
-            "page", (b"", "")
-        )
-        if not raw.strip():
-            self._send(400, render_error("No file came through. Pick the saved .html page and try again."))
-            return
-        page = raw.decode("utf-8", "replace")
-        if "<html" not in page.lower() and "<!doctype" not in page.lower():
-            self._send(422, render_error(
-                "That file doesn't look like a saved web page.",
-                f"{filename or 'upload'}: {len(raw)} bytes. "
-                "In your browser use File > Save Page As, then pick 'Web page, HTML only'.",
-            ))
-            return
-        source = _canonical(page) or f"file://{filename or 'saved-page.html'}"
-        try:
-            recipe = extract_html(page, source)
-        except CleanError as e:
-            self._send(422, render_error(str(e), filename))
-            return
-        except Exception as e:  # noqa: BLE001
-            self._send(500, render_error("Something broke while cleaning that file.", repr(e)))
-            return
-        sys.stderr.write("  cleaned a saved page: %s (%s)\n" % (recipe.title, filename))
-        self._send(200, render(recipe, image_uri=inline_image(recipe.image)))
+        body = self.rfile.read(length) if length else b""
+        code, page = clean_upload(ctype, body)
+        self._send(code, page)
 
     def _send(self, code: int, body: str) -> None:
         data = body.encode("utf-8")
